@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import config
 
@@ -523,10 +523,27 @@ class Pyttsx3TTSEngine:
         self._done_event = threading.Event()
         self._done_event.set()
         self._worker: threading.Thread | None = None
+        self._subtitle_callback: Any | None = None
         self.last_timings: dict[str, float | None] = {
             "dispatch_ms": None,
             "playback_ms": None,
         }
+
+    def set_subtitle_callback(self, callback: Any | None) -> None:
+        """Register an optional callback(event, full_text, spoken_prefix) for subtitle sync."""
+        with self._lock:
+            self._subtitle_callback = callback
+
+    def _emit_subtitle(self, event: str, full_text: str, spoken_prefix: str) -> None:
+        """Invoke subtitle sync callback safely without impacting audio playback."""
+        with self._lock:
+            callback = self._subtitle_callback
+        if callback is None:
+            return
+        try:
+            callback(event, full_text, spoken_prefix)
+        except Exception:
+            pass
 
     def prewarm(self) -> None:
         """Start the persistent SAPI5 worker thread early to eliminate first-speech COM delay."""
@@ -618,7 +635,29 @@ class Pyttsx3TTSEngine:
 
                 loop_started = False
                 play_t0 = time.perf_counter()
+                last_prefix = ""
+                word_token = None
                 try:
+                    if hasattr(engine, "connect"):
+                        def _on_word(_name=None, location=0, length=0, **_kw):
+                            nonlocal last_prefix
+                            with self._lock:
+                                if gen_id != self._generation:
+                                    return
+                            try:
+                                end_idx = max(0, int(location) + max(0, int(length)))
+                            except (TypeError, ValueError):
+                                return
+                            if end_idx > 0:
+                                last_prefix = text[: min(len(text), end_idx)]
+                                self._emit_subtitle("word", text, last_prefix)
+
+                        try:
+                            word_token = engine.connect("started-word", _on_word)
+                        except Exception:
+                            word_token = None
+
+                    self._emit_subtitle("start", text, "")
                     engine.say(text)
                     engine.startLoop(False)
                     loop_started = True
@@ -634,9 +673,17 @@ class Pyttsx3TTSEngine:
                         interrupted = gen_id != self._generation
                     if interrupted:
                         engine.stop()
+                        self._emit_subtitle("stop", text, last_prefix)
+                    else:
+                        self._emit_subtitle("end", text, text)
                 except Exception:
-                    pass
+                    self._emit_subtitle("stop", text, last_prefix)
                 finally:
+                    if word_token is not None and hasattr(engine, "disconnect"):
+                        try:
+                            engine.disconnect(word_token)
+                        except Exception:
+                            pass
                     if loop_started:
                         try:
                             engine.endLoop()

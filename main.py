@@ -1,4 +1,4 @@
-"""Entry point for ZENO assistant (text, voice, and wake-test modes)."""
+"""Entry point for ZENO voice-first assistant (voice, text, and wake-test modes)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import difflib
 import re
 import sys
+import threading
 import time
 from collections import Counter
 from enum import Enum
@@ -20,6 +21,7 @@ if str(_APP_DIR) not in sys.path:
 
 import config
 from brain import OllamaUnavailableError, ZenoBrain
+from subtitle_ui import NullSubtitleUI, SubtitleController, UIStatus, run_with_subtitle_ui
 from voice import (
     MicrophoneUnavailableError,
     TranscriptionError,
@@ -222,13 +224,26 @@ def _ask_brain_safely(brain: ZenoBrain, command: str, *, debug: bool = False) ->
         return _format_brain_error(exc)
 
 
-def _safe_speak(text: str, *, blocking: bool = False, debug: bool = False) -> None:
-    """Speak text via TTS without allowing SAPI5/audio driver errors to crash voice mode."""
+def _safe_speak(
+    text: str,
+    *,
+    blocking: bool = False,
+    debug: bool = False,
+    ui: SubtitleController | None = None,
+) -> bool:
+    """Speak text via TTS without allowing SAPI5/audio driver errors to crash voice mode.
+
+    Returns True when speech dispatch succeeded, False on recoverable TTS failure.
+    """
     try:
         speak(text, blocking=blocking)
+        return True
     except Exception as exc:
+        if ui is not None:
+            ui.set_error(f"Speech output unavailable: {exc}")
         if debug:
             print(f"[debug] tts error: {exc}", file=sys.stderr)
+        return False
 
 
 def _normalize_control_phrase(text: str) -> str:
@@ -338,6 +353,77 @@ def _is_tts_echo(heard: str, last_spoken: str | None) -> bool:
     return False
 
 
+def _wait_for_tts_playback(
+    *,
+    stop_event: threading.Event | None = None,
+    ui: SubtitleController | None = None,
+) -> bool:
+    """Wait until active TTS finishes (plus a short acoustic tail) to avoid self-capture.
+
+    Returns True if we waited for active playback, False if TTS was already idle.
+    """
+    if not getattr(config, "PAUSE_MIC_DURING_TTS", True):
+        return False
+    if not _is_tts_speaking():
+        return False
+
+    if ui is not None:
+        ui.set_status(UIStatus.SPEAKING)
+    max_wait = max(0.5, float(getattr(config, "TTS_MIC_GUARD_MAX_SECONDS", 60.0)))
+    deadline = time.monotonic() + max_wait
+    while _is_tts_speaking():
+        if stop_event is not None and stop_event.is_set():
+            stop_speaking()
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.03)
+
+    tail = max(0.0, float(getattr(config, "TTS_MIC_GUARD_TAIL_SECONDS", 0.15)))
+    if tail > 0 and (stop_event is None or not stop_event.is_set()):
+        time.sleep(tail)
+    return True
+
+
+def _attempt_mic_reconnect(
+    *,
+    mic_index: int | None,
+    ui: SubtitleController,
+    stop_event: threading.Event | None,
+    debug: bool,
+) -> VoiceListener | None:
+    """Try bounded reconnection attempts after a mid-session microphone disconnect."""
+    attempts = max(0, int(getattr(config, "MIC_RECONNECT_ATTEMPTS", 3)))
+    delay = max(0.1, float(getattr(config, "MIC_RECONNECT_DELAY_SECONDS", 1.5)))
+    for attempt in range(1, attempts + 1):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        ui.set_status(UIStatus.ERROR, f"Reconnecting microphone ({attempt}/{attempts})…")
+        if debug:
+            print(f"[debug] microphone reconnect attempt {attempt}/{attempts}")
+        if stop_event is not None:
+            if stop_event.wait(delay):
+                return None
+        else:
+            time.sleep(delay)
+        try:
+            reconnected = VoiceListener(device_index=mic_index)
+            ui.clear_error()
+            return reconnected
+        except MicrophoneUnavailableError as exc:
+            ui.set_error(f"Microphone unavailable: {exc}")
+    return None
+
+
+def _should_launch_subtitle_ui(args: argparse.Namespace) -> bool:
+    """Return True when the Tkinter subtitle window should open automatically."""
+    if args.mode != "voice" or getattr(args, "no_ui", False):
+        return False
+    if not getattr(config, "SUBTITLE_UI_ENABLED", True):
+        return False
+    return sys.stdout is None or sys.stdout.isatty()
+
+
 def run_voice_mode(
     brain: ZenoBrain,
     debug: bool = False,
@@ -345,11 +431,18 @@ def run_voice_mode(
     *,
     continuous: bool | None = None,
     conversation_timeout: float | None = None,
+    ui: SubtitleController | None = None,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Run the voice-controlled loop with continuous conversation state management."""
+    active_ui: SubtitleController = ui if ui is not None else NullSubtitleUI()
+    active_ui.set_status(UIStatus.INITIALIZING, "Initializing microphone…")
+
     try:
         listener = VoiceListener(device_index=mic_index)
     except MicrophoneUnavailableError as exc:
+        active_ui.set_status(UIStatus.ERROR, "Microphone unavailable")
+        active_ui.set_error(str(exc))
         print(f"Microphone error: {exc}", file=sys.stderr)
         print("Tip: run 'python main.py --mode text' to test without a microphone.", file=sys.stderr)
         return 1
@@ -375,7 +468,31 @@ def run_voice_mode(
         f"Say '{config.WAKE_PHRASE}, <command>' to start, "
         "'Hey Zeno stop' to interrupt, or Ctrl+C to exit.\n"
     )
+    active_ui.set_status(UIStatus.INITIALIZING, "Preparing voice engine…")
     _prewarm_tts()
+    active_ui.clear_error()
+
+    # Wire optional SAPI5 word-level subtitle synchronization without touching engines
+    # that do not implement set_subtitle_callback.
+    subtitle_hook_engine = None
+    try:
+        engine = get_tts_engine()
+        if hasattr(engine, "set_subtitle_callback"):
+            def _on_tts_subtitle(event: str, full_text: str, spoken_prefix: str) -> None:
+                if event == "start":
+                    active_ui.set_status(UIStatus.SPEAKING)
+                    active_ui.set_assistant_subtitle(full_text, "")
+                elif event == "word":
+                    active_ui.set_assistant_subtitle(full_text, spoken_prefix)
+                elif event == "end":
+                    active_ui.set_assistant_subtitle(full_text, full_text)
+                elif event == "stop":
+                    active_ui.set_assistant_subtitle(full_text, spoken_prefix or None)
+
+            engine.set_subtitle_callback(_on_tts_subtitle)
+            subtitle_hook_engine = engine
+    except Exception:
+        subtitle_hook_engine = None
 
     state = ConversationState.STANDBY
     last_activity_at: float | None = None
@@ -402,180 +519,248 @@ def run_voice_mode(
         else:
             _transition_to_standby("single_turn_complete")
 
-    while True:
-        tts_active_before_listen = _is_tts_speaking()
-        try:
-            heard = listener.listen()
-        except KeyboardInterrupt:
-            stop_speaking()
-            print(f"\n{config.NAME}: Goodbye.")
-            return 0
-        except MicrophoneUnavailableError as exc:
-            stop_speaking()
-            print(f"Microphone error: {exc}", file=sys.stderr)
-            return 1
-        except TranscriptionError as exc:
-            if not reported_stt_error:
-                msg = (
-                    "Local speech transcription hit an error. "
-                    "Check console diagnostics for details."
-                )
-                print(f"{config.NAME}: {msg} ({exc})")
-                _safe_speak(msg, debug=debug)
-                reported_stt_error = True
-            if debug:
-                print(f"[debug] stt error: {exc}")
-            # Transcription failures must never activate a standby session or reset/extend
-            # the active inactivity timer.
-            if state == ConversationState.ACTIVE and (
-                not use_continuous
-                or (
-                    last_activity_at is not None
-                    and (time.monotonic() - last_activity_at) >= timeout_sec
-                )
-            ):
-                _transition_to_standby("stt_error_after_timeout")
-            continue
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                stop_speaking()
+                return 0
 
-        # Exclude asynchronous TTS playback duration from user inactivity when playback
-        # finishes between listen() cycles.
-        if (
-            state == ConversationState.ACTIVE
-            and tts_active_before_listen
-            and not _is_tts_speaking()
-        ):
-            last_activity_at = time.monotonic()
-
-        if heard is None or not heard.strip():
-            echo_candidate = None
-            if state == ConversationState.ACTIVE and (
-                not use_continuous
-                or (
-                    last_activity_at is not None
-                    and (time.monotonic() - last_activity_at) >= timeout_sec
-                )
-            ):
-                _transition_to_standby(f"inactive>={timeout_sec:g}s")
-            continue
-
-        reported_stt_error = False
-
-        if debug:
-            print(f"[debug] state={state.value} heard={heard!r}")
-
-        # Panic check always interrupts ongoing speech immediately in both STANDBY and ACTIVE
-        if _is_panic(heard) or (
-            state == ConversationState.ACTIVE
-            and _normalize_control_phrase(heard) == "stop"
-        ):
-            stop_speaking()
-            _transition_to_standby("panic_stop")
-            print(f"{config.NAME}: Stopped.")
-            continue
-
-        # Ignore likely self-TTS echo immediately after speech playback before consuming command
-        current_echo = echo_candidate
-        echo_candidate = None
-        if state == ConversationState.ACTIVE and _is_tts_echo(heard, current_echo):
-            if debug:
-                print(f"[debug] ignored self-TTS echo: {heard!r}")
-            continue
-
-        t_wake0 = time.perf_counter()
-        wake = match_wake(heard)
-        wake_ms = (time.perf_counter() - t_wake0) * 1000.0
-        if state == ConversationState.STANDBY:
-            if debug:
-                print(
-                    f"[debug] wake decision: matched={wake.matched} "
-                    f"({wake.reason}) | wake_ms={wake_ms:.1f}ms | stripped={wake.stripped!r}"
-                )
-            if not wake.matched:
-                continue
-
-            if not wake.stripped:
-                state = ConversationState.SPEAKING
-                print(f"{config.NAME}: Yes, I'm listening.")
-                t_tts0 = time.perf_counter()
-                _safe_speak("Yes, I'm listening.", debug=debug)
-                tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
-                if debug:
-                    _print_debug_timings(
-                        listener=listener,
-                        wake_ms=wake_ms,
-                        brain=brain,
-                        brain_wall_ms=0.0,
-                        tts_dispatch_ms=tts_dispatch_ms,
-                    )
-                echo_candidate = "Yes, I'm listening."
-                state = ConversationState.ACTIVE
+            waited_for_tts = _wait_for_tts_playback(stop_event=stop_event, ui=active_ui)
+            if stop_event is not None and stop_event.is_set():
+                stop_speaking()
+                return 0
+            if waited_for_tts and state == ConversationState.ACTIVE:
                 last_activity_at = time.monotonic()
-                continue
 
-            command = wake.stripped
-        else:
-            if wake.matched and not wake.stripped:
-                state = ConversationState.SPEAKING
-                print(f"{config.NAME}: Yes, I'm listening.")
-                t_tts0 = time.perf_counter()
-                _safe_speak("Yes, I'm listening.", debug=debug)
-                tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
-                if debug:
-                    _print_debug_timings(
-                        listener=listener,
-                        wake_ms=wake_ms,
-                        brain=brain,
-                        brain_wall_ms=0.0,
-                        tts_dispatch_ms=tts_dispatch_ms,
-                    )
-                _enter_active_or_standby("Yes, I'm listening.")
-                continue
-
-            command = wake.stripped if wake.matched else heard.strip()
-
-        if _is_sleep_command(command):
-            state = ConversationState.RETURN_TO_STANDBY
-            sleep_msg = "Going back to standby."
-            print(f"{config.NAME}: {sleep_msg}")
-            _safe_speak(sleep_msg, debug=debug)
-            _transition_to_standby("explicit_sleep_command")
-            continue
-
-        if _is_exit_command(command):
-            stop_speaking()
-            print(f"{config.NAME}: Goodbye.")
-            _safe_speak("Goodbye.", blocking=True, debug=debug)
-            return 0
-
-        print(f"You: {command}")
-        state = ConversationState.PROCESSING
-        t_brain0 = time.perf_counter()
-        reply = _ask_brain_safely(brain, command, debug=debug)
-        brain_wall_ms = (time.perf_counter() - t_brain0) * 1000.0
-        state = ConversationState.SPEAKING
-        print(f"{config.NAME}: {reply}\n")
-        t_tts0 = time.perf_counter()
-        _safe_speak(reply, debug=debug)
-        tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
-        if debug:
-            _print_debug_timings(
-                listener=listener,
-                wake_ms=wake_ms,
-                brain=brain,
-                brain_wall_ms=brain_wall_ms,
-                tts_dispatch_ms=tts_dispatch_ms,
+            tts_active_before_listen = _is_tts_speaking()
+            listen_detail = (
+                "Follow-up mode"
+                if state == ConversationState.ACTIVE
+                else f"Say \"{config.WAKE_PHRASE}\""
             )
-        _enter_active_or_standby(reply)
+            active_ui.set_status(UIStatus.LISTENING, listen_detail)
+
+            try:
+                heard = listener.listen()
+            except KeyboardInterrupt:
+                stop_speaking()
+                print(f"\n{config.NAME}: Goodbye.")
+                return 0
+            except MicrophoneUnavailableError as exc:
+                stop_speaking()
+                active_ui.set_status(UIStatus.ERROR, "Microphone disconnected")
+                active_ui.set_error(f"Microphone error: {exc}")
+                print(f"Microphone error: {exc}", file=sys.stderr)
+                reconnected = _attempt_mic_reconnect(
+                    mic_index=mic_index,
+                    ui=active_ui,
+                    stop_event=stop_event,
+                    debug=debug,
+                )
+                if reconnected is None:
+                    return 1
+                listener = reconnected
+                continue
+            except TranscriptionError as exc:
+                active_ui.set_status(UIStatus.ERROR, "Speech recognition issue")
+                active_ui.set_error(f"Speech recognition error: {exc}")
+                if not reported_stt_error:
+                    msg = (
+                        "Local speech transcription hit an error. "
+                        "Check console diagnostics for details."
+                    )
+                    print(f"{config.NAME}: {msg} ({exc})")
+                    active_ui.set_assistant_subtitle(msg)
+                    _safe_speak(msg, debug=debug, ui=active_ui)
+                    reported_stt_error = True
+                if debug:
+                    print(f"[debug] stt error: {exc}")
+                # Transcription failures must never activate a standby session or reset/extend
+                # the active inactivity timer.
+                if state == ConversationState.ACTIVE and (
+                    not use_continuous
+                    or (
+                        last_activity_at is not None
+                        and (time.monotonic() - last_activity_at) >= timeout_sec
+                    )
+                ):
+                    _transition_to_standby("stt_error_after_timeout")
+                continue
+
+            # Exclude asynchronous TTS playback duration from user inactivity when playback
+            # finishes between listen() cycles.
+            if (
+                state == ConversationState.ACTIVE
+                and tts_active_before_listen
+                and not _is_tts_speaking()
+            ):
+                last_activity_at = time.monotonic()
+
+            if heard is None or not heard.strip():
+                echo_candidate = None
+                if state == ConversationState.ACTIVE and (
+                    not use_continuous
+                    or (
+                        last_activity_at is not None
+                        and (time.monotonic() - last_activity_at) >= timeout_sec
+                    )
+                ):
+                    _transition_to_standby(f"inactive>={timeout_sec:g}s")
+                continue
+
+            reported_stt_error = False
+            active_ui.clear_error()
+
+            if debug:
+                print(f"[debug] state={state.value} heard={heard!r}")
+
+            # Panic check always interrupts ongoing speech immediately in both STANDBY and ACTIVE
+            if _is_panic(heard) or (
+                state == ConversationState.ACTIVE
+                and _normalize_control_phrase(heard) == "stop"
+            ):
+                stop_speaking()
+                _transition_to_standby("panic_stop")
+                active_ui.set_user_subtitle(heard)
+                active_ui.set_assistant_subtitle("Stopped.")
+                print(f"{config.NAME}: Stopped.")
+                continue
+
+            # Ignore likely self-TTS echo immediately after speech playback before consuming command
+            current_echo = echo_candidate
+            echo_candidate = None
+            if state == ConversationState.ACTIVE and _is_tts_echo(heard, current_echo):
+                if debug:
+                    print(f"[debug] ignored self-TTS echo: {heard!r}")
+                continue
+
+            t_wake0 = time.perf_counter()
+            wake = match_wake(heard)
+            wake_ms = (time.perf_counter() - t_wake0) * 1000.0
+            if state == ConversationState.STANDBY:
+                if debug:
+                    print(
+                        f"[debug] wake decision: matched={wake.matched} "
+                        f"({wake.reason}) | wake_ms={wake_ms:.1f}ms | stripped={wake.stripped!r}"
+                    )
+                if not wake.matched:
+                    continue
+
+                active_ui.set_status(UIStatus.HEARING)
+                active_ui.set_user_subtitle(heard)
+
+                if not wake.stripped:
+                    state = ConversationState.SPEAKING
+                    ack = "Yes, I'm listening."
+                    active_ui.set_status(UIStatus.SPEAKING)
+                    active_ui.set_assistant_subtitle(ack)
+                    print(f"{config.NAME}: {ack}")
+                    t_tts0 = time.perf_counter()
+                    _safe_speak(ack, debug=debug, ui=active_ui)
+                    tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
+                    if debug:
+                        _print_debug_timings(
+                            listener=listener,
+                            wake_ms=wake_ms,
+                            brain=brain,
+                            brain_wall_ms=0.0,
+                            tts_dispatch_ms=tts_dispatch_ms,
+                        )
+                    echo_candidate = ack
+                    state = ConversationState.ACTIVE
+                    last_activity_at = time.monotonic()
+                    continue
+
+                command = wake.stripped
+            else:
+                active_ui.set_status(UIStatus.HEARING)
+                active_ui.set_user_subtitle(heard)
+
+                if wake.matched and not wake.stripped:
+                    state = ConversationState.SPEAKING
+                    ack = "Yes, I'm listening."
+                    active_ui.set_status(UIStatus.SPEAKING)
+                    active_ui.set_assistant_subtitle(ack)
+                    print(f"{config.NAME}: {ack}")
+                    t_tts0 = time.perf_counter()
+                    _safe_speak(ack, debug=debug, ui=active_ui)
+                    tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
+                    if debug:
+                        _print_debug_timings(
+                            listener=listener,
+                            wake_ms=wake_ms,
+                            brain=brain,
+                            brain_wall_ms=0.0,
+                            tts_dispatch_ms=tts_dispatch_ms,
+                        )
+                    _enter_active_or_standby(ack)
+                    continue
+
+                command = wake.stripped if wake.matched else heard.strip()
+
+            if _is_sleep_command(command):
+                state = ConversationState.RETURN_TO_STANDBY
+                sleep_msg = "Going back to standby."
+                active_ui.set_status(UIStatus.SPEAKING)
+                active_ui.set_assistant_subtitle(sleep_msg)
+                print(f"{config.NAME}: {sleep_msg}")
+                _safe_speak(sleep_msg, debug=debug, ui=active_ui)
+                _transition_to_standby("explicit_sleep_command")
+                continue
+
+            if _is_exit_command(command):
+                stop_speaking()
+                bye_msg = "Goodbye."
+                active_ui.set_status(UIStatus.SPEAKING)
+                active_ui.set_assistant_subtitle(bye_msg)
+                print(f"{config.NAME}: {bye_msg}")
+                _safe_speak(bye_msg, blocking=True, debug=debug, ui=active_ui)
+                return 0
+
+            active_ui.set_user_subtitle(command)
+            print(f"You: {command}")
+            state = ConversationState.PROCESSING
+            active_ui.set_status(UIStatus.THINKING)
+            t_brain0 = time.perf_counter()
+            reply = _ask_brain_safely(brain, command, debug=debug)
+            brain_wall_ms = (time.perf_counter() - t_brain0) * 1000.0
+            state = ConversationState.SPEAKING
+            active_ui.set_status(UIStatus.SPEAKING)
+            active_ui.set_assistant_subtitle(reply)
+            print(f"{config.NAME}: {reply}\n")
+            t_tts0 = time.perf_counter()
+            _safe_speak(reply, debug=debug, ui=active_ui)
+            tts_dispatch_ms = (time.perf_counter() - t_tts0) * 1000.0
+            if debug:
+                _print_debug_timings(
+                    listener=listener,
+                    wake_ms=wake_ms,
+                    brain=brain,
+                    brain_wall_ms=brain_wall_ms,
+                    tts_dispatch_ms=tts_dispatch_ms,
+                )
+            _enter_active_or_standby(reply)
+    finally:
+        if subtitle_hook_engine is not None:
+            try:
+                subtitle_hook_engine.set_subtitle_callback(None)
+            except Exception:
+                pass
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
-    parser = argparse.ArgumentParser(description="ZENO — voice-controlled laptop assistant.")
+    parser = argparse.ArgumentParser(description="ZENO — voice-first laptop assistant.")
     parser.add_argument(
         "--mode",
-        choices=["text", "voice", "wake-test"],
-        default="text",
-        help="Mode: 'text' (terminal), 'voice' (mic + TTS), or 'wake-test' (10 wake attempts).",
+        choices=["voice", "text", "wake-test"],
+        default="voice",
+        help="Mode: 'voice' (default, mic + subtitles + TTS), 'text' (dev/debug REPL), or 'wake-test'.",
+    )
+    parser.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Disable the subtitle overlay window in voice mode.",
     )
     parser.add_argument(
         "--list-mics",
@@ -603,6 +788,42 @@ def _print_tool_output(tool_name: str, args: dict[str, object], output: str) -> 
     print(f"[output] {output}")
 
 
+def _run_voice_session(
+    args: argparse.Namespace,
+    *,
+    ui: SubtitleController | None = None,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Initialize ZenoBrain and run voice mode cleanly with guaranteed teardown."""
+    if ui is not None:
+        ui.set_status(UIStatus.INITIALIZING, "Connecting to local AI…")
+    try:
+        brain = ZenoBrain(on_tool_output=_print_tool_output)
+    except (ValueError, OllamaUnavailableError) as exc:
+        if ui is not None:
+            ui.set_status(UIStatus.ERROR, "Startup error")
+            ui.set_error(str(exc))
+        print(f"Startup error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if ui is not None:
+            ui.set_status(UIStatus.ERROR, "Startup error")
+            ui.set_error(f"Failed to initialize {config.NAME}: {exc}")
+        print(f"Failed to initialize {config.NAME}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return run_voice_mode(
+            brain,
+            debug=args.debug,
+            mic_index=args.mic_index,
+            ui=ui,
+            stop_event=stop_event,
+        )
+    finally:
+        brain.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Initialize ZENO and start the selected interaction loop."""
     args = parse_args(argv)
@@ -612,6 +833,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "wake-test":
         return run_wake_test(mic_index=args.mic_index)
+
+    if args.mode == "voice":
+        if _should_launch_subtitle_ui(args):
+            return run_with_subtitle_ui(
+                lambda ui, stop_event: _run_voice_session(
+                    args, ui=ui, stop_event=stop_event
+                ),
+                title=config.NAME,
+                enabled=True,
+            )
+        return _run_voice_session(args)
 
     try:
         brain = ZenoBrain(on_tool_output=_print_tool_output)
@@ -623,9 +855,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        if args.mode == "voice":
-            return run_voice_mode(brain, debug=args.debug, mic_index=args.mic_index)
-
         run_text_mode(brain, debug=args.debug)
         return 0
     finally:

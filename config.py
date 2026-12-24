@@ -250,6 +250,12 @@ _raw_mic_index = (
     os.getenv("ZENO_MIC_INDEX") or os.getenv("MANGS_MIC_INDEX") or ""
 ).strip()
 MIC_DEVICE_INDEX: int | None = int(_raw_mic_index) if _raw_mic_index.isdigit() else None
+MIC_RECONNECT_ATTEMPTS: int = _parse_non_negative_int_env("ZENO_MIC_RECONNECT_ATTEMPTS", 3)
+MIC_RECONNECT_DELAY_SECONDS: float = _parse_positive_float_env("ZENO_MIC_RECONNECT_DELAY", 1.5)
+PAUSE_MIC_DURING_TTS: bool = _parse_bool_env("ZENO_PAUSE_MIC_DURING_TTS", True)
+TTS_MIC_GUARD_TAIL_SECONDS: float = _parse_positive_float_env("ZENO_TTS_MIC_GUARD_TAIL", 0.15)
+TTS_MIC_GUARD_MAX_SECONDS: float = _parse_positive_float_env("ZENO_TTS_MIC_GUARD_MAX", 60.0)
+SUBTITLE_UI_ENABLED: bool = _parse_bool_env("ZENO_SUBTITLE_UI", True)
 LISTEN_TIMEOUT_SECONDS: float = _parse_positive_float_env("ZENO_LISTEN_TIMEOUT", 4.0)
 PHRASE_TIME_LIMIT_SECONDS: float = _parse_positive_float_env("ZENO_PHRASE_TIME_LIMIT", 10.0)
 AMBIENT_CALIBRATION_SECONDS: float = _parse_positive_float_env("ZENO_AMBIENT_CALIBRATION", 0.5)

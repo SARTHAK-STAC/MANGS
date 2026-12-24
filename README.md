@@ -21,20 +21,19 @@ JARVIS-inspired, offline-capable, voice-controlled Windows desktop AI assistant 
    - `ZENO_OLLAMA_HOST=http://localhost:11434`
    - `ZENO_MIC_INDEX` (or legacy `MANGS_MIC_INDEX`) pins an input microphone index.
    - `ZENO_STT_MODEL` (default `small`), `ZENO_STT_DEVICE` (default `cpu`), `ZENO_STT_COMPUTE_TYPE` (default `int8`), and `ZENO_STT_LANGUAGE` (default `en`) configure local `faster-whisper`.
-4. Run in text mode (no microphone needed):
+4. Launch ZENO in **voice-first mode** (default — local `faster-whisper` STT + subtitle overlay + SAPI5 TTS + local Ollama):
    ```powershell
-   python main.py --mode text --debug
+   python main.py
    ```
-   Example commands:
-   - `Hey Zeno, open notepad`
-   - `Hey Zeno, how's my battery and CPU?`
-   - `Hey Zeno, search for ESP32-S3 pinout`
-   - `Hey Zeno, find my resume pdf`
-5. Run in voice mode (local `faster-whisper` STT + SAPI5 TTS + local Ollama):
-   ```powershell
-   python main.py --mode voice --debug
-   ```
-   Say `"Hey Zeno, <command>"`, `"Hey Zeno"` alone for `"Yes, I'm listening."`, or `"Hey Zeno stop"` / `"Zeno stop"` to interrupt speech and return to idle.
+   Useful options:
+   - `python main.py --debug` — show timing diagnostics and recognized speech in console.
+   - `python main.py --no-ui` — disable the subtitle overlay window (or set `ZENO_SUBTITLE_UI=false`).
+   - `python main.py --mode text --debug` — explicit text REPL for development/debug without a microphone.
+   Say `"Hey Zeno, <command>"`, `"Hey Zeno"` alone for `"Yes, I'm listening."`, or `"Hey Zeno stop"` / `"Zeno stop"` to interrupt speech and return to standby.
+5. Optional voice-first environment variables:
+   - `ZENO_SUBTITLE_UI` (default `true`) toggles the lightweight Tkinter subtitle window.
+   - `ZENO_PAUSE_MIC_DURING_TTS` (default `true`) pauses mic capture while ZENO speaks to avoid self-echo.
+   - `ZENO_MIC_RECONNECT_ATTEMPTS` (default `3`) retries after a mid-session microphone disconnect.
 
 ## Microphone Selection & Diagnostics
 
