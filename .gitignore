@@ -26,3 +26,6 @@ __pycache__/
 
 # Model weights
 *.pt
+
+*.wav
+*.pt
