@@ -1,0 +1,10 @@
+requests==2.34.2
+python-dotenv==1.2.4
+psutil==7.2.2
+SpeechRecognition==3.17.0
+PyAudio==0.2.14
+pyttsx3==2.99
+faster-whisper==1.2.1
+numpy==2.5.5
+opencv-python==5.1.0.95
+ultralytics==8.4.220
