@@ -20,3 +20,9 @@ __pycache__/
 
 # Model weights
 *.pt
+
+# Audio recordings
+*.wav
+
+# Model weights
+*.pt
