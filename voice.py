@@ -788,7 +788,31 @@ def list_input_microphones() -> list[tuple[int, str]]:
 if sr is not None:
 
     class _SafeMicrophone(sr.Microphone):
-        """sr.Microphone subclass that surfaces stream-open errors and guards cleanup."""
+        """sr.Microphone subclass that surfaces stream-open errors, guards cleanup,
+        and publishes real incoming PCM amplitude to audio_level.GLOBAL_AUDIO_LEVEL.
+        """
+
+        class _MeteredStream:
+            """Thin wrapper around MicrophoneStream that taps real PCM chunks."""
+
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def read(self, size):
+                data = self._inner.read(size)
+                try:
+                    import audio_level
+
+                    audio_level.GLOBAL_AUDIO_LEVEL.push_mic_pcm(data)
+                except Exception:
+                    pass
+                return data
+
+            def close(self) -> None:
+                self._inner.close()
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
 
         def __enter__(self):
             assert self.stream is None, "This audio source is already inside a context manager"
@@ -802,7 +826,7 @@ if sr is not None:
                     frames_per_buffer=self.CHUNK,
                     input=True,
                 )
-                self.stream = self.MicrophoneStream(raw_stream)
+                self.stream = self._MeteredStream(self.MicrophoneStream(raw_stream))
             except Exception:
                 self.stream = None
                 try:
@@ -1158,6 +1182,14 @@ class VoiceListener:
                 self.recognizer.adjust_for_ambient_noise(
                     source, duration=self.calibration_seconds
                 )
+                try:
+                    import audio_level
+
+                    audio_level.GLOBAL_AUDIO_LEVEL.set_mic_threshold(
+                        float(self.recognizer.energy_threshold)
+                    )
+                except Exception:
+                    pass
             self._calibrated = True
             self.last_timings = {"calibration_ms": (time.perf_counter() - t0) * 1000.0}
         except MicrophoneUnavailableError:

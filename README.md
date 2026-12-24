@@ -27,11 +27,13 @@ JARVIS-inspired, offline-capable, voice-controlled Windows desktop AI assistant 
    ```
    Useful options:
    - `python main.py --debug` — show timing diagnostics and recognized speech in console.
+   - `python main.py --compact` — launch the particle UI in compact windowed mode (or press `F11` / `Esc` / double-click to toggle fullscreen).
    - `python main.py --no-ui` — disable the subtitle overlay window (or set `ZENO_SUBTITLE_UI=false`).
    - `python main.py --mode text --debug` — explicit text REPL for development/debug without a microphone.
    Say `"Hey Zeno, <command>"`, `"Hey Zeno"` alone for `"Yes, I'm listening."`, or `"Hey Zeno stop"` / `"Zeno stop"` to interrupt speech and return to standby.
 5. Optional voice-first environment variables:
-   - `ZENO_SUBTITLE_UI` (default `true`) toggles the lightweight Tkinter subtitle window.
+   - `ZENO_SUBTITLE_UI` (default `true`) toggles the pure-black sand-particle interface.
+   - `ZENO_UI_FULLSCREEN` (default `true`), `ZENO_PARTICLE_COUNT` (default `2600`), `ZENO_UI_TARGET_FPS` (default `33`).
    - `ZENO_PAUSE_MIC_DURING_TTS` (default `true`) pauses mic capture while ZENO speaks to avoid self-echo.
    - `ZENO_MIC_RECONNECT_ATTEMPTS` (default `3`) retries after a mid-session microphone disconnect.
 

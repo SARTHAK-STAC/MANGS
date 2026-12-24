@@ -763,6 +763,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Disable the subtitle overlay window in voice mode.",
     )
     parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Launch the sand particle interface in compact windowed mode instead of fullscreen.",
+    )
+    parser.add_argument(
         "--list-mics",
         action="store_true",
         help="List available input microphone devices with their indices and exit.",
@@ -842,6 +847,9 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 title=config.NAME,
                 enabled=True,
+                fullscreen=(config.UI_FULLSCREEN and not args.compact),
+                particle_count=config.PARTICLE_COUNT,
+                target_fps=config.UI_TARGET_FPS,
             )
         return _run_voice_session(args)
 
